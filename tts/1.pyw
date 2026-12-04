@@ -2894,12 +2894,14 @@ class TTSApp(QWidget):
                 raise RuntimeError("Azure voices/list 获取失败（未知原因）。")
 
             voices: list[dict] = []
+            azure_list_failed = False
             if mode == "azure":
                 try:
                     voices = _load_azure_voices_sync()
                 except Exception as e:
                     # Azure 拉取失败时，回退 Edge 列表，避免界面空
                     self.log_view.append(f"⚠ Azure 语音列表获取失败，已回退 Edge 列表：{e}")
+                    azure_list_failed = True
                     mode = "edge"
 
             if mode != "azure":
@@ -2923,6 +2925,17 @@ class TTSApp(QWidget):
             # 兜底：若获取为空，提示并回退到 CLI（尽量保持可用）
             if not voices:
                 raise RuntimeError("语音列表为空（可能网络/区域/被拦截/Key 配置错误）。")
+
+            if azure_list_failed and not any(
+                v.get("ShortName") == "zh-CN-XiaoxiaoMultilingualNeural" for v in voices
+            ):
+                voices.append({
+                    "ShortName": "zh-CN-XiaoxiaoMultilingualNeural",
+                    "Locale": "zh-CN",
+                    "Gender": "Female",
+                    "Status": "Azure备用（未验证）",
+                })
+                self.log_view.append("⚠ 已提供 Xiaoxiao 多语言备用选项；当前区域是否支持需通过合成验证。")
 
             voices_by_region_lang: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
             for v in voices:
@@ -3024,8 +3037,13 @@ class TTSApp(QWidget):
             fallback_lang.setFlags(fallback_lang.flags() | Qt.ItemIsAutoTristate | Qt.ItemIsUserCheckable)
             fallback_lang.setCheckState(0, Qt.Unchecked)
             
-            for voice in ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "zh-CN-YunjianNeural"]:
-                child = QTreeWidgetItem(fallback_lang, [voice, "", "", ""])
+            fallback_voices = ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "zh-CN-YunjianNeural"]
+            if hasattr(self, "mode_combo") and self.mode_combo.currentData() == "azure":
+                fallback_voices.append("zh-CN-XiaoxiaoMultilingualNeural")
+                self.log_view.append("⚠ Xiaoxiao 多语言是 Azure 备用选项，当前区域是否支持需通过合成验证。")
+            for voice in fallback_voices:
+                status = "Azure备用（未验证）" if voice == "zh-CN-XiaoxiaoMultilingualNeural" else ""
+                child = QTreeWidgetItem(fallback_lang, [voice, "", "", status])
                 child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.Unchecked)
                 self.voice_items[voice] = child
