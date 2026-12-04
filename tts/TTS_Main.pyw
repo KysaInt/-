@@ -38,7 +38,7 @@ def check_and_regenerate_ui():
 # 先尝试生成 ui_form.py 再导入
 check_and_regenerate_ui()
 
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 from PySide6.QtGui import QIcon, QGuiApplication
 from PySide6.QtCore import QSize, Qt
 try:
@@ -149,14 +149,18 @@ _MOD2_PATH = os.path.join(_SCRIPT_DIR, "2.pyw")
 
 try:
     ModuleOneWidget = load_class_from_file(_MOD1_PATH, "tts_module_1", "TTSApp")
+    module_one_error = None
 except Exception as e:
     print(f"导入模块一失败: {e}")
+    module_one_error = f"{type(e).__name__}: {e}"
     ModuleOneWidget = None
 
 try:
     ModuleTwoWidget = load_class_from_file(_MOD2_PATH, "subtitle_module_2", "SubtitlePauseMatcherUI")
+    module_two_error = None
 except Exception as e:
     print(f"导入模块二失败: {e}")
+    module_two_error = f"{type(e).__name__}: {e}"
     ModuleTwoWidget = None
 
 
@@ -182,6 +186,10 @@ class MainWidget(QWidget):
         if ModuleOneWidget is not None:
             self.module1 = ModuleOneWidget()
             page_layout_1.addWidget(self.module1)
+        else:
+            error_label = QLabel(f"情绪TTS模块加载失败：\n{module_one_error}")
+            error_label.setWordWrap(True)
+            page_layout_1.addWidget(error_label)
         self.ui.navigationList.item(0).setText("情绪TTS")
 
         # --- 模块二：字幕停顿匹配 ---
@@ -194,6 +202,10 @@ class MainWidget(QWidget):
         if ModuleTwoWidget is not None:
             self.module2 = ModuleTwoWidget()
             page_layout_2.addWidget(self.module2)
+        else:
+            error_label = QLabel(f"字幕匹配模块加载失败：\n{module_two_error}")
+            error_label.setWordWrap(True)
+            page_layout_2.addWidget(error_label)
         self.ui.navigationList.item(1).setText("字幕匹配")
 
         # 可选：隐藏第三页占位（若不需要）

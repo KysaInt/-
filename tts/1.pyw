@@ -376,7 +376,7 @@ def _azure_fetch_speech_usage_metrics(days: int = 30) -> dict[str, float]:
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTextEdit,
     QLabel, QTreeWidget, QTreeWidgetItem, QHeaderView, QLineEdit, QCheckBox,
-    QComboBox, QSplitter, QSizePolicy, QSlider, QSpacerItem
+    QComboBox, QSplitter, QSizePolicy, QSlider, QSpacerItem, QFileDialog
 )
 from PySide6.QtCore import QThread, Signal, Qt, QUrl
 from PySide6.QtGui import QIntValidator, QIcon, QDesktopServices, QGuiApplication, QPalette
@@ -476,10 +476,10 @@ def apply_edge_tts_patch():
         communicate.Communicate.__init__ = patched_communicate_init  
         communicate.split_text_by_byte_length = patched_split
         
-        print("✓ edge-tts SSML情绪标签补丁已应用")
+        print("edge-tts SSML情绪标签补丁已应用")
         return True
     except Exception as e:
-        print(f"⚠ edge-tts补丁应用失败: {e}")
+        print(f"edge-tts补丁应用失败: {e}")
         return False
 # ==================== 补丁代码结束 ====================
 
@@ -1006,6 +1006,28 @@ class SubtitleGenerator:
 
         return "\n".join(srt_output).strip() + "\n"
 
+def parse_srt_segments(content: str) -> list[str]:
+    content = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not content:
+        raise ValueError("字幕文件为空")
+    segments = []
+    timestamp = re.compile(
+        r"^\d{2,}:[0-5]\d:[0-5]\d[,.]\d{3}\s*-->\s*"
+        r"\d{2,}:[0-5]\d:[0-5]\d[,.]\d{3}(?:\s+.*)?$"
+    )
+    for number, block in enumerate(re.split(r"\n[ \t]*\n+", content), 1):
+        lines = block.split("\n")
+        if lines and lines[0].strip().isdigit():
+            lines = lines[1:]
+        if len(lines) < 2 or not timestamp.fullmatch(lines[0].strip()):
+            raise ValueError(f"第 {number} 个字幕段格式错误，需包含时间轴和文本")
+        text = "\n".join(line.strip() for line in lines[1:] if line.strip())
+        if not text:
+            raise ValueError(f"第 {number} 个字幕段没有文本")
+        segments.append(text)
+    return segments
+
+
 class TTSWorker(QThread):
     progress = Signal(str)
     finished = Signal(str)  # Pass worker's voice name on finish
@@ -1034,6 +1056,7 @@ class TTSWorker(QThread):
         azure_sentence_silence_ms: int = 0,
         subtitle_lines: int = 1,
         selected_txt_files: list[str] | None = None,
+        manual_text: str = "",
     ):
         super().__init__(parent)
         self.voice = voice
@@ -1067,7 +1090,8 @@ class TTSWorker(QThread):
         except Exception:
             self.azure_sentence_silence_ms = 0
         # 仅处理的文本文件（可选）：若为 None 则扫描目录全部 .txt
-        self.selected_txt_files = list(selected_txt_files) if selected_txt_files else None
+        self.selected_txt_files = list(selected_txt_files) if selected_txt_files is not None else None
+        self.manual_text = manual_text.strip()
 
     def _uses_custom_ssml(self) -> bool:
         # 统一由“启用情绪控制(SSML)”开关控制：
@@ -1483,8 +1507,9 @@ class TTSWorker(QThread):
         existing.add(candidate.lower())
         return candidate
 
-    async def generate_line_audio(self, text: str, base_name: str, line_output_dir: str) -> None:
-        lines = SubtitleGenerator._prepare_lines(text, self.subtitle_rule, self.line_length)
+    async def generate_line_audio(self, text: str, base_name: str, line_output_dir: str,
+                                  segments: list[str] | None = None) -> None:
+        lines = segments if segments is not None else SubtitleGenerator._prepare_lines(text, self.subtitle_rule, self.line_length)
         if not lines:
             self.progress.emit(f"    ⚠ [{self.voice}] 按行输出时未生成有效行，已跳过。")
             return
@@ -1533,20 +1558,25 @@ class TTSWorker(QThread):
         os.makedirs(dir_path, exist_ok=True)
         # 使用传入的选择列表，否则扫描 txt 子目录全部
         if self.selected_txt_files is not None:
-            files = [f for f in self.selected_txt_files if f.lower().endswith('.txt')]
+            files = [f for f in self.selected_txt_files if f.lower().endswith(('.txt', '.srt'))]
         else:
-            files = [f for f in os.listdir(dir_path) if f.lower().endswith('.txt')]
-        if not files:
+            files = [f for f in os.listdir(dir_path) if f.lower().endswith(('.txt', '.srt'))]
+        if not files and not self.manual_text:
             # 需要穿透日志过滤（否则用户只看到线程结束，看不到原因）
             self.progress.emit(f"⚠ [{self.voice}] txt 子目录未找到任何 .txt 文件！")
             return
 
         self.progress.emit(f"[{self.voice}] 开始处理任务...")
-        for txt_file in files:
-            txt_path = os.path.join(dir_path, txt_file)
+        sources = [(os.path.basename(path), os.path.join(dir_path, path), None) for path in files]
+        if self.manual_text:
+            sources.append(("手动输入.txt", None, self.manual_text))
+        for txt_file, txt_path, manual_text in sources:
             try:
-                with open(txt_path, 'r', encoding='utf-8') as f:
-                    text = f.read().strip()
+                if txt_path is not None:
+                    with open(txt_path, 'r', encoding='utf-8-sig') as f:
+                        text = f.read().strip()
+                else:
+                    text = manual_text
                 if not text:
                     # 需要穿透日志过滤（否则用户只看到没输出）
                     self.progress.emit(f"⚠ [{self.voice}] {txt_file} 为空，已跳过。")
@@ -1557,6 +1587,12 @@ class TTSWorker(QThread):
                 base_name = os.path.splitext(txt_file)[0]
                 txt_output_dir = os.path.join(self.output_root, base_name)
                 voice_output_dir = os.path.join(txt_output_dir, self.voice)
+
+                if txt_file.lower().endswith(".srt"):
+                    segments = parse_srt_segments(text)
+                    line_dir = os.path.join(voice_output_dir, "lines")
+                    await self.generate_line_audio("", base_name, line_dir, segments)
+                    continue
 
                 if self.default_output or self.extra_line_output:
                     os.makedirs(voice_output_dir, exist_ok=True)
@@ -1667,7 +1703,7 @@ class TTSApp(QWidget):
         self.punctuation_combo.addItem("中文标点 → 英文标点", "to_halfwidth")
         self.punctuation_combo.addItem("英文标点 → 中文标点", "to_fullwidth")
         self.punctuation_combo.addItem("删除标点符号", "remove_punctuation")
-        self.punctuation_combo.setToolTip("启用“标点转换”后，选择规则会立即对 ./txt 内已勾选的 txt 执行转换")
+        self.punctuation_combo.setToolTip("启用“标点转换”后，选择规则会立即修改所有已勾选的 TXT 文件，包括手动添加的文件")
 
 
 
@@ -1928,6 +1964,7 @@ class TTSApp(QWidget):
         self.text_tree = QTreeWidget()
         self.text_tree.setHeaderLabels(["文件名"])
         self.text_tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self._external_text_files = []
         self.selected_texts_label = QLabel("已选择: 0 个文本")
         self.selected_texts_label.setStyleSheet("QLabel { font-weight: bold; padding: 3px; }")
         self.selected_texts_label.setWordWrap(True)
@@ -1936,6 +1973,17 @@ class TTSApp(QWidget):
         text_inner.addWidget(self.label_text)
         text_inner.addWidget(self.selected_texts_label)
         text_inner.addWidget(self.text_tree)
+        self.add_text_files_button = QPushButton("添加 TXT/SRT 文件")
+        self.add_text_files_button.clicked.connect(self.add_text_files)
+        text_inner.addWidget(self.add_text_files_button)
+        self.manual_text_checkbox = QCheckBox("使用手动输入的文本")
+        self.manual_text_input = QTextEdit()
+        self.manual_text_input.setPlaceholderText("在此输入或粘贴文本")
+        self.manual_text_input.setMaximumHeight(120)
+        self.manual_text_input.setEnabled(False)
+        self.manual_text_checkbox.toggled.connect(self.manual_text_input.setEnabled)
+        text_inner.addWidget(self.manual_text_checkbox)
+        text_inner.addWidget(self.manual_text_input)
         self.text_box.setContentLayout(text_inner)
 
         # --- 子折叠栏：语音模型 ---
@@ -2130,26 +2178,31 @@ class TTSApp(QWidget):
         self.log_view.append("===============================")
         self.log_view.append(" 微软 Edge TTS 文本转语音助手")
         self.log_view.append("===============================")
-        self.log_view.append("1. 将需要转换的文本放在 txt 子目录 (./txt) 内的 .txt 文件中")
+        self.log_view.append("1. 选择 txt 目录或手动添加的 TXT/SRT 文件，也可手动输入文本")
+        self.log_view.append("   SRT 文件按字幕段落生成独立音频，不使用原时间轴")
         self.log_view.append("2. 在下方树状列表中勾选一个或多个语音模型")
         self.log_view.append("3. 点击“开始转换”按钮启动")
         self.log_view.append("4. 可选：勾选“同步生成 SRT 字幕文件”并调整参数")
         self.log_view.append("")
 
     def populate_texts(self):
-        """扫描 txt 子目录的 .txt 文件，填充至文本树（默认全选）。"""
+        """扫描 txt 子目录并显示手动添加的文件。"""
         try:
             self.text_tree.blockSignals(True)
             self.text_tree.clear()
             dir_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "txt")
             os.makedirs(dir_path, exist_ok=True)
-            txt_files = sorted([f for f in os.listdir(dir_path) if f.lower().endswith('.txt')])
+            txt_files = sorted([os.path.join(dir_path, f) for f in os.listdir(dir_path)
+                                if f.lower().endswith(('.txt', '.srt'))])
+            paths = list(dict.fromkeys(txt_files + self._external_text_files))
             # 顶层汇总节点，便于一键全选/全不选
-            root_item = QTreeWidgetItem(self.text_tree, ["TXT 文件"])
+            root_item = QTreeWidgetItem(self.text_tree, ["TXT/SRT 文件"])
             root_item.setFlags(root_item.flags() | Qt.ItemIsAutoTristate | Qt.ItemIsUserCheckable)
             root_item.setCheckState(0, Qt.Checked)
-            for name in txt_files:
-                child = QTreeWidgetItem(root_item, [name])
+            for path in paths:
+                child = QTreeWidgetItem(root_item, [os.path.basename(path)])
+                child.setData(0, Qt.UserRole, path)
+                child.setToolTip(0, path)
                 child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
                 child.setCheckState(0, Qt.Checked)
         finally:
@@ -2157,8 +2210,30 @@ class TTSApp(QWidget):
         # 初始化已选择提示
         self._update_selected_texts_label()
 
+    def add_text_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择文本或字幕文件", "", "文本和字幕文件 (*.txt *.srt)")
+        if not paths:
+            return
+        existing = {os.path.normcase(os.path.abspath(p)) for p in self._external_text_files}
+        root = self.text_tree.topLevelItem(0)
+        existing.update(os.path.normcase(os.path.abspath(root.child(i).data(0, Qt.UserRole)))
+                        for i in range(root.childCount()))
+        for path in paths:
+            path = os.path.abspath(path)
+            normalized = os.path.normcase(path)
+            if normalized in existing:
+                continue
+            existing.add(normalized)
+            self._external_text_files.append(path)
+            child = QTreeWidgetItem(root, [os.path.basename(path)])
+            child.setData(0, Qt.UserRole, path)
+            child.setToolTip(0, path)
+            child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
+            child.setCheckState(0, Qt.Checked)
+        self._update_selected_texts_label()
+
     def get_selected_texts(self) -> list[str]:
-        """返回用户勾选的 .txt 文件名列表（位于 ./txt 子目录）。"""
+        """返回用户勾选的文件路径。"""
         results: list[str] = []
         root = self.text_tree.invisibleRootItem()
         for i in range(root.childCount()):
@@ -2166,12 +2241,7 @@ class TTSApp(QWidget):
             for j in range(top.childCount()):
                 item = top.child(j)
                 if item.checkState(0) == Qt.Checked:
-                    results.append(item.text(0))
-            # 若意外无子项且顶层被选中
-            if top.childCount() == 0 and top.checkState(0) == Qt.Checked:
-                name = top.text(0)
-                if name.lower().endswith('.txt'):
-                    results.append(name)
+                    results.append(item.data(0, Qt.UserRole))
         return results
 
     def _update_selected_texts_label(self, *args):
@@ -2180,10 +2250,10 @@ class TTSApp(QWidget):
         if count == 0:
             self.selected_texts_label.setText("已选择: 0 个文本")
         elif count <= 5:
-            names = ", ".join(selected)
+            names = ", ".join(os.path.basename(path) for path in selected)
             self.selected_texts_label.setText(f"已选择 {count} 个文本: {names}")
         else:
-            preview = ", ".join(selected[:5])
+            preview = ", ".join(os.path.basename(path) for path in selected[:5])
             self.selected_texts_label.setText(f"已选择 {count} 个文本: {preview}... 等")
 
     def _on_manual_refresh_auth(self):
@@ -3290,13 +3360,25 @@ class TTSApp(QWidget):
             self.log_view.append("错误：请至少选择一个语音模型。")
             return
         selected_texts = self.get_selected_texts() if hasattr(self, 'get_selected_texts') else []
-        if not selected_texts:
+        manual_text = self.manual_text_input.toPlainText().strip() if self.manual_text_checkbox.isChecked() else ""
+        if self.manual_text_checkbox.isChecked() and not manual_text:
+            self.log_view.append("错误：手动输入的文本为空。")
+            return
+        if not selected_texts and not manual_text:
             self.log_view.append("错误：请至少勾选一个文本文件。")
+            return
+        output_names = [os.path.splitext(os.path.basename(path))[0].casefold() for path in selected_texts]
+        if manual_text:
+            output_names.append("手动输入".casefold())
+        if len(output_names) != len(set(output_names)):
+            self.log_view.append("错误：所选文件的名称重复，会覆盖输出；请重命名后重试。")
             return
 
         default_output_enabled = self.default_output_checkbox.isChecked()
         extra_line_output = self.extra_line_checkbox.isChecked()
-        if not default_output_enabled and not extra_line_output:
+        if not default_output_enabled and not extra_line_output and (manual_text or any(
+            path.lower().endswith(".txt") for path in selected_texts
+        )):
             self.log_view.append("错误：请至少选择一种输出方式（整段音频或按行输出）。")
             return
 
@@ -3356,6 +3438,7 @@ class TTSApp(QWidget):
                 azure_sentence_silence_ms=int(self.azure_sentence_silence_input.text() or 0),
                 subtitle_lines=subtitle_lines_value,
                 selected_txt_files=selected_texts,
+                manual_text=manual_text,
             )
             worker.progress.connect(self._append_filtered_log)
             worker.finished.connect(self.on_worker_finished)
@@ -3389,7 +3472,7 @@ class TTSApp(QWidget):
         if conversion_type == "none":
             return
         
-        # 获取被勾选的 txt 文件（若无面板则退化为全量），路径改为 ./txt
+        # 仅对已勾选的 TXT 文件执行原地转换，不修改 SRT。
         dir_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "txt")
         os.makedirs(dir_path, exist_ok=True)
         if hasattr(self, 'get_selected_texts'):
@@ -3398,7 +3481,7 @@ class TTSApp(QWidget):
             txt_files = [f for f in os.listdir(dir_path) if f.lower().endswith('.txt')]
         
         if not txt_files:
-            self.log_view.append("txt 子目录内未找到任何 .txt 文件")
+            self.log_view.append("未勾选任何 .txt 文件")
             return
         
         converted_count = 0

@@ -1,12 +1,12 @@
 {
   "default_output": true,
-  "srt_enabled": true,
-  "extra_line_output": true,
+  "srt_enabled": false,
+  "extra_line_output": false,
   "line_length": 28,
   "subtitle_lines": 1,
   "subtitle_rule": "rule_2",
   "selected_voices": [
-    "zh-CN-XiaoxiaoMultilingualNeural"
+    "zh-CN-XiaoxiaoNeural"
   ],
   "voice_rate": "+0%",
   "voice_pitch": "+0Hz",
@@ -17,7 +17,7 @@
   "voice_role": "",
   "panel_states": {
     "settings": true,
-    "text": true,
+    "text": false,
     "output": true,
     "voice": false
   },
@@ -25,7 +25,7 @@
     9,
     9,
     574,
-    960
+    1121
   ],
   "tts_mode": "azure",
   "azure_tts_endpoint": "https://eastasia.api.cognitive.microsoft.com/",
@@ -36,5 +36,5 @@
   "ssml_line_break_ms": 0,
   "ssml_emphasis_level": "",
   "azure_sentence_silence_ms": 0,
-  "punctuation_enabled": false
+  "punctuation_enabled": true
 }
